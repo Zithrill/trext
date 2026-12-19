@@ -191,6 +191,7 @@ impl App {
             return;
         };
         let lines = layout::layout_wide(&content, &self.layout_options());
+        self.mouse.reset();
         self.mode = Mode::Zoom { lines, x: 0, y: 0 };
     }
 

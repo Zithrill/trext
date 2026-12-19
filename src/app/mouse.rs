@@ -4,7 +4,7 @@
 //! gives it back for the terminal's own selection.
 
 use super::{App, Mode};
-use crate::layout::Role;
+use crate::layout::{Line, Role};
 use crate::rexio;
 use crate::select::{self, Pos};
 use crate::tty::{Input, Key, Mouse, MouseKind};
@@ -72,33 +72,51 @@ impl MouseState {
 }
 
 impl App {
-    /// The document position under a screen cell. `None` off the document.
-    fn position_at(&self, x: usize, y: usize) -> Option<Pos> {
-        let line = self.top + y;
-        if y >= self.view_rows() || line >= self.doc.lines.len() {
-            return None;
-        }
-        let (_, margin) = self.geometry();
-        Some(Pos { line, cell: x.saturating_sub(margin) })
+    /// One block opened wide, in place of the document.
+    fn zoomed(&self) -> bool {
+        matches!(self.mode, Mode::Zoom { .. })
     }
 
-    /// The same, but a cell off the document counts as the nearest row, so
-    /// a drag can run past the edges.
+    /// What is on screen to select from: its lines, the line on the top
+    /// row, and the cell that the left edge of the screen shows (less than
+    /// zero when there is a margin).
+    pub(super) fn shown(&self) -> (&[Line], usize, isize) {
+        match &self.mode {
+            Mode::Zoom { lines, x, y } => (lines, *y, *x as isize - 1),
+            _ => (&self.doc.lines, self.top, -(self.geometry().1 as isize)),
+        }
+    }
+
+    /// The position under a screen cell. `None` off the text.
+    fn position_at(&self, x: usize, y: usize) -> Option<Pos> {
+        let (lines, top, left) = self.shown();
+        let line = top + y;
+        if y >= self.view_rows() || line >= lines.len() {
+            return None;
+        }
+        Some(Pos { line, cell: (x as isize + left).max(0) as usize })
+    }
+
+    /// The same, but a cell off the text counts as the nearest row, so a
+    /// drag can run past the edges.
     fn nearest_position(&self, x: usize, y: usize) -> Option<Pos> {
-        let last = self.doc.lines.len().checked_sub(1)?;
-        let line = (self.top + y.min(self.view_rows() - 1)).min(last);
-        let (_, margin) = self.geometry();
-        Some(Pos { line, cell: x.saturating_sub(margin) })
+        let (lines, top, left) = self.shown();
+        let last = lines.len().checked_sub(1)?;
+        let line = (top + y.min(self.view_rows() - 1)).min(last);
+        Some(Pos { line, cell: (x as isize + left).max(0) as usize })
     }
 
     fn unit_range(&self, pos: Pos, unit: Unit) -> Option<(Pos, Pos)> {
-        let line = self.doc.lines.get(pos.line)?;
+        let (lines, _, _) = self.shown();
+        let line = lines.get(pos.line)?;
         match unit {
             Unit::Cell => Some((pos, pos)),
             Unit::Word => select::word_at(line, pos.cell)
                 .map(|(a, b)| (Pos { line: pos.line, cell: a }, Pos { line: pos.line, cell: b })),
             Unit::Block => {
                 let (first, last) = match line.block.map(|b| self.block_lines[b]) {
+                    // The zoomed view holds one block and nothing else.
+                    _ if self.zoomed() => (0, lines.len() - 1),
                     Some((first, last)) if first != usize::MAX => (first, last),
                     _ => (pos.line, pos.line),
                 };
@@ -108,19 +126,25 @@ impl App {
     }
 
     pub(super) fn mouse(&mut self, m: Mouse) {
-        match self.mode {
-            Mode::Normal => {}
+        let wheel = match m.kind {
+            MouseKind::WheelUp => Some(Key::Up),
+            MouseKind::WheelDown => Some(Key::Down),
+            _ => None,
+        };
+        match (&self.mode, wheel) {
+            (Mode::Normal, _) | (Mode::Zoom { .. }, None) => {}
             // The lists and the zoomed view take the wheel as arrow keys.
-            Mode::Outline { .. } | Mode::Zoom { .. } | Mode::Backlinks { .. } => {
-                self.set_pointer("default");
-                let key = match m.kind {
-                    MouseKind::WheelUp => Key::Up,
-                    MouseKind::WheelDown => Key::Down,
-                    _ => return,
-                };
+            (Mode::Outline { .. } | Mode::Zoom { .. } | Mode::Backlinks { .. }, Some(key)) => {
                 for _ in 0..WHEEL {
                     self.input(Input::Key(key));
                 }
+                if self.mouse.drag.is_some() {
+                    self.drag_to(m.x, m.y);
+                }
+                return;
+            }
+            (Mode::Outline { .. } | Mode::Backlinks { .. }, None) => {
+                self.set_pointer("default");
                 return;
             }
             _ => return,
@@ -193,6 +217,9 @@ impl App {
     /// While the button is held at the top or bottom edge, the document
     /// scrolls under the pointer. Called a few times a second.
     pub(super) fn drag_tick(&mut self) {
+        if self.zoomed() {
+            return;
+        }
         let Some(&Drag { at: (x, y), moved: true, .. }) = self.mouse.drag.as_ref() else { return };
         let step = if y == 0 {
             -2
@@ -224,6 +251,9 @@ impl App {
 
     /// Whether a cell is on the box of a task.
     fn task_at(&self, pos: Pos) -> Option<usize> {
+        if self.zoomed() {
+            return None;
+        }
         let line = self.doc.lines.get(pos.line)?;
         let block = line.block.filter(|&b| self.doc.blocks[b].task.is_some())?;
         let on_box = select::span_at(line, pos.cell).is_some_and(|s| s.text == "☑" || s.text == "☐");
@@ -236,6 +266,9 @@ impl App {
         let Some(pos) = self.position_at(x, y) else { return };
         self.dirty = true;
         self.mouse.selection = None;
+        if self.zoomed() {
+            return;
+        }
         if let Some(link) = select::link_at(&self.doc.lines[pos.line], pos.cell) {
             let url = self.doc.links[link].url.clone();
             self.follow_link(&url);
@@ -258,6 +291,13 @@ impl App {
 
     /// The pointer moved with no button held: show what a click would do.
     fn hover(&mut self, x: usize, y: usize) {
+        if self.zoomed() {
+            let (lines, _, _) = self.shown();
+            let text = self.position_at(x, y).and_then(|p| select::span_at(&lines[p.line], p.cell));
+            let shape = if text.is_some_and(|s| s.role != Role::Frame) { "text" } else { "default" };
+            self.set_pointer(shape);
+            return;
+        }
         let pos = self.position_at(x, y);
         let line = pos.and_then(|p| self.doc.lines.get(p.line));
         let link = pos.zip(line).and_then(|(p, line)| select::link_at(line, p.cell));
@@ -307,11 +347,14 @@ impl App {
         });
     }
 
+    /// What the selection covers: cells inside a table, a run elsewhere.
+    pub(super) fn region(&self) -> Option<select::Region> {
+        let (from, to) = self.mouse.selection?.range();
+        Some(select::region(self.shown().0, from, to))
+    }
+
     pub(super) fn selected_text(&self) -> String {
-        match self.mouse.selection.map(|s| s.range()) {
-            Some((from, to)) => select::text(&self.doc.lines, from, to),
-            None => String::new(),
-        }
+        self.region().map(|region| select::text_of(self.shown().0, &region)).unwrap_or_default()
     }
 
     /// The Markdown source of every block the selection touches.
@@ -341,6 +384,11 @@ impl App {
             self.copy_picture(picture);
             return true;
         }
+        if markdown && self.zoomed() {
+            // The zoomed view is one block: its Markdown is that block's.
+            self.copy_block();
+            return true;
+        }
         let text = if markdown { self.selected_source() } else { self.selected_text() };
         if text.is_empty() {
             self.say("Nothing to copy there");
@@ -364,6 +412,9 @@ impl App {
 
     /// The picture under a cell, as an index into the document's images.
     fn picture_at(&self, pos: Pos) -> Option<usize> {
+        if self.zoomed() {
+            return None;
+        }
         let line = self.doc.lines.get(pos.line)?;
         let (index, _) = line.image?;
         let image = self.doc.images.get(index).filter(|i| !i.heading)?;
@@ -390,6 +441,9 @@ impl App {
 
     /// The picture that the selection is, when it is one picture and no text.
     pub(super) fn selected_picture(&self) -> Option<usize> {
+        if self.zoomed() {
+            return None;
+        }
         let (from, to) = self.mouse.selection?.range();
         let picture = self.doc.lines.get(from.line)?.image.map(|(i, _)| i).filter(|&i| !self.doc.images[i].heading)?;
         let only = (from.line..=to.line)
@@ -412,10 +466,13 @@ impl App {
     fn copy_at(&mut self, x: usize, y: usize) {
         let Some(pos) = self.position_at(x, y) else { return };
         self.dirty = true;
-        if self.mouse.selection.is_some_and(|s| s.range().0 <= pos && pos <= s.range().1) {
+        let inside = self.region().and_then(|region| select::range_on(&region, self.shown().0, pos.line));
+        if inside.is_some_and(|(first, last)| pos.cell >= first && pos.cell <= last) {
             self.copy_selection(false);
         } else if self.select_picture(pos) {
             self.copy_selection(false);
+        } else if self.zoomed() {
+            self.say("Right-click copies a selection");
         } else if let Some(link) = select::link_at(&self.doc.lines[pos.line], pos.cell) {
             let url = self.doc.links[link].url.clone();
             let _ = self.tty.write(&rexio::copy_sequence(&url));

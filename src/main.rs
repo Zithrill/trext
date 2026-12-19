@@ -69,6 +69,7 @@ Control commands:
   toggle N              tick or untick the task on source line N
   search TEXT           search for TEXT
   top, bottom, reload, quit
+  restart               start again in place, as the build installed now
   follow on|off, pin on|off
   seen                  mark the document as read
   reply PANE            set the pane that comments are sent to

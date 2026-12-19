@@ -154,6 +154,12 @@ struct App {
     events: Sender<Event>,
     dirty: bool,
     quit: bool,
+    /// Leave, then start the program again in this pane.
+    restart: bool,
+    /// When the program's own file was last written, as it was at the start.
+    exe_stamp: Option<SystemTime>,
+    /// A newer build has been installed since this one started.
+    update_ready: bool,
 }
 
 pub fn run(config: Config) -> Result<(), String> {
@@ -253,6 +259,9 @@ pub fn run(config: Config) -> Result<(), String> {
         events: tx,
         dirty: true,
         quit: false,
+        restart: false,
+        exe_stamp: exe_stamp(),
+        update_ready: false,
     };
     if app.settings.mouse && app.config.mouse {
         app.mouse.on = true;
@@ -292,7 +301,7 @@ pub fn run(config: Config) -> Result<(), String> {
     let mut pending: Vec<u8> = Vec::new();
     let mut last_tick = Instant::now();
     let mut last_color_query = Instant::now();
-    while !app.quit {
+    while !app.quit && !app.restart {
         let settled = app.background.is_some() || started.elapsed() >= settle;
         if app.dirty && settled {
             app.draw();
@@ -335,7 +344,19 @@ pub fn run(config: Config) -> Result<(), String> {
     if let Some(path) = socket {
         let _ = std::fs::remove_file(path);
     }
+    if app.restart {
+        // Becomes the installed build, in the same pane, on the same file.
+        use std::os::unix::process::CommandExt;
+        let program = std::env::current_exe().map_err(|e| e.to_string())?;
+        let error = std::process::Command::new(program).args(app.restart_args()).exec();
+        return Err(format!("could not restart: {error}"));
+    }
     Ok(())
+}
+
+/// When the running program's file was last written.
+fn exe_stamp() -> Option<SystemTime> {
+    std::fs::metadata(std::env::current_exe().ok()?).ok()?.modified().ok()
 }
 
 fn stamp_of(path: &Path) -> Option<(SystemTime, u64)> {
@@ -366,6 +387,45 @@ impl App {
         let margin = if cols >= 30 { 2 } else { 1 };
         let width = self.config.width.unwrap_or(MAX_WIDTH).min(cols - 2 * margin);
         (width, (cols - width) / 2)
+    }
+
+    /// Arranges to start the program again in place, on the same document
+    /// and line. Refused when that would lose something.
+    fn ask_restart(&mut self) -> Result<(), String> {
+        if self.path.is_none() && self.origin.is_none() {
+            return Err("A document read from standard input cannot be reopened".into());
+        }
+        if !self.comments.is_empty() {
+            return Err("Send your comments first (C): a restart would lose them".into());
+        }
+        self.restart = true;
+        Ok(())
+    }
+
+    /// The command line that brings this viewer back as it is now.
+    fn restart_args(&self) -> Vec<String> {
+        let mut args: Vec<String> = Vec::new();
+        if let Some(width) = self.config.width {
+            args.extend(["--width".into(), width.to_string()]);
+        }
+        let flags = [
+            (!self.config.images, "--no-images"),
+            (!self.follow, "--no-follow"),
+            (!self.mouse.on, "--no-mouse"),
+            (self.config.remote == Some(true), "--remote"),
+            (self.config.remote == Some(false), "--no-remote"),
+        ];
+        args.extend(flags.iter().filter(|(on, _)| *on).map(|(_, flag)| flag.to_string()));
+        if let Some(pane) = &self.reply_to {
+            args.extend(["--reply-to".into(), pane.clone()]);
+        }
+        args.extend(["--line".into(), (self.top_source_line() + 1).to_string()]);
+        match (&self.path, &self.origin) {
+            (Some(path), _) => args.push(path.display().to_string()),
+            (None, Some(url)) => args.push(url.clone()),
+            (None, None) => {}
+        }
+        args
     }
 
     fn max_top(&self) -> usize {
@@ -653,6 +713,14 @@ impl App {
             self.dirty = true;
         }
         self.drag_tick();
+        if !self.update_ready && exe_stamp() != self.exe_stamp {
+            // Wait for the file to settle: an install may still be writing it.
+            let settled = exe_stamp().is_some_and(|at| at.elapsed().is_ok_and(|age| age > Duration::from_secs(2)));
+            if settled {
+                self.update_ready = true;
+                self.dirty = true;
+            }
+        }
         self.report_to_rex();
     }
 
@@ -1069,6 +1137,11 @@ impl App {
                 self.extend_visual();
             }
             Key::Char('v') => self.toggle_visual(),
+            Key::Char('U') => {
+                if let Err(e) = self.ask_restart() {
+                    self.say(e);
+                }
+            }
             Key::Char('M') => self.toggle_mouse(),
             Key::Char('/') => self.mode = Mode::Search(String::new()),
             Key::Char('n') => self.next_hit(true),
@@ -1207,7 +1280,23 @@ impl App {
         let max_x = widest.saturating_sub(self.size.cols.saturating_sub(2));
         let max_y = lines.len().saturating_sub(rows);
         let (x, y) = match key {
-            Key::Esc | Key::Enter | Key::Char('q') | Key::Char('z') | Key::Ctrl('c') => return,
+            // Esc first lets go of a selection, then closes the view.
+            Key::Esc if self.mouse.selection.is_some() => {
+                self.mouse.reset();
+                (x, y)
+            }
+            Key::Esc | Key::Enter | Key::Char('q') | Key::Char('z') | Key::Ctrl('c') => {
+                self.mouse.reset();
+                return;
+            }
+            Key::Char('y') | Key::Char('Y') => {
+                // Copying reads what is on screen, so the view goes back first.
+                self.mode = Mode::Zoom { lines, x, y };
+                if !self.copy_selection(key == Key::Char('Y')) {
+                    self.copy_block();
+                }
+                return;
+            }
             Key::Left | Key::Char('h') => (x.saturating_sub(8), y),
             Key::Right | Key::Char('l') => ((x + 8).min(max_x), y),
             Key::Up | Key::Char('k') => (x, y.saturating_sub(1)),
@@ -1349,6 +1438,11 @@ impl App {
                 self.quit = true;
                 ok()
             }
+            // Start again as the build that is installed now.
+            "restart" => match self.ask_restart() {
+                Ok(()) => ok(),
+                Err(e) => format!("err\t{e}"),
+            },
             other => format!("err\tunknown command {other}"),
         }
     }

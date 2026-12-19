@@ -94,20 +94,16 @@ impl App {
         let theme = self.theme;
         // (image, first row shown, rows shown, screen row, column)
         let mut bands: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
+        let region = self.region();
         for row in 0..rows {
             let _ = write!(out, "\x1b[{};1H\x1b[0m\x1b[2K", row + 1);
             let index = self.top + row;
             let Some(line) = self.doc.lines.get(index) else { continue };
             self.gutter(index, line, margin, out);
             // The characters of this line that are selected.
-            let chosen =
-                self.mouse.selection.map(|s| s.range()).filter(|(a, b)| index >= a.line && index <= b.line).map(
-                    |(a, b)| {
-                        let first = if index == a.line { a.cell } else { 0 };
-                        let last = if index == b.line { b.cell } else { usize::MAX };
-                        select::char_range(line, first, last)
-                    },
-                );
+            let chosen = region
+                .and_then(|region| select::range_on(&region, &self.doc.lines, index))
+                .map(|(first, last)| select::char_range(line, first, last));
             if let Some((image, image_row)) = line.image {
                 layout::write_spans(&line.spans, &Draw { skip: 0, max: width, links: None }, &|_, _| None, out);
                 // A selected picture shows the selection behind it.
@@ -132,8 +128,10 @@ impl App {
                 .collect();
             let selected = self.selected_link;
             let hovered = self.mouse.hover_link;
+            // Whole cells are tinted edge to edge, padding included.
+            let solid = line.row.is_some() && matches!(region, Some(select::Region::Cells { .. }));
             let over = |at: usize, span: &Span| -> Option<Style> {
-                if chosen.is_some_and(|(from, to)| at >= from && at < to) && span.role != Role::Frame {
+                if chosen.is_some_and(|(from, to)| at >= from && at < to) && (solid || span.role != Role::Frame) {
                     return Some(theme.selected_over(span.style));
                 }
                 for &(from, to, current) in &hits {
@@ -176,10 +174,20 @@ impl App {
 
     fn draw_zoom(&self, lines: &[Line], x: usize, y: usize, rows: usize, out: &mut String) {
         let max = self.size.cols.saturating_sub(2);
+        let theme = self.theme;
+        let region = self.mouse.selection.map(|s| s.range()).map(|(from, to)| select::region(lines, from, to));
         for row in 0..rows {
             let _ = write!(out, "\x1b[{};1H\x1b[0m\x1b[2K ", row + 1);
             if let Some(line) = lines.get(y + row) {
-                layout::write_spans(&line.spans, &Draw { skip: x, max, links: None }, &|_, _| None, out);
+                let chosen = region
+                    .and_then(|region| select::range_on(&region, lines, y + row))
+                    .map(|(first, last)| select::char_range(line, first, last));
+                let solid = line.row.is_some() && matches!(region, Some(select::Region::Cells { .. }));
+                let over = |at: usize, span: &Span| -> Option<Style> {
+                    let inside = chosen.is_some_and(|(from, to)| at >= from && at < to);
+                    (inside && (solid || span.role != Role::Frame)).then(|| theme.selected_over(span.style))
+                };
+                layout::write_spans(&line.spans, &Draw { skip: x, max, links: None }, &over, out);
             }
         }
     }
@@ -283,6 +291,7 @@ impl App {
             ("click", "follow a link, tick a task, select a picture"),
             ("right-click", "copy the selection, picture or link under it"),
             ("M", "give the mouse back to the terminal, or take it"),
+            ("U", "restart as the newest installed version"),
             ("e", "open your editor at this line"),
             ("c  C", "comment on the block; send the comments to the agent"),
             ("", ""),
@@ -334,7 +343,10 @@ impl App {
             Mode::Search(text) => format!("/{text}▏"),
             Mode::Comment(text) => format!("comment: {text}▏"),
             Mode::Outline { .. } => "↑↓ move · return jumps · esc closes".into(),
-            Mode::Zoom { .. } => "←→ ↑↓ scroll · esc closes".into(),
+            Mode::Zoom { .. } => match &self.message {
+                Some((text, _)) => text.clone(),
+                None => "←→ ↑↓ scroll · drag selects · y copies · esc closes".into(),
+            },
             Mode::Backlinks { .. } => "↑↓ move · return opens · esc closes".into(),
             Mode::Help => String::new(),
             Mode::Normal => match (&self.message, self.cursor) {
@@ -353,6 +365,9 @@ impl App {
         // The right side lists what needs attention first; the least
         // important parts are dropped when the pane is narrow.
         let mut parts: Vec<String> = Vec::new();
+        if self.update_ready {
+            parts.push("new version (U)".into());
+        }
         let blocked = self.remote_blocked();
         if blocked > 0 {
             parts.push(format!("{blocked} remote (R)"));

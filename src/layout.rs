@@ -68,6 +68,13 @@ pub struct Line {
     pub join: Join,
     /// For a row of an image: the text it stands for when copied.
     pub copy: Option<String>,
+    /// For a line of a table: which table of the document, and which of its
+    /// rows. A row whose cells wrap takes several lines.
+    pub row: Option<(usize, usize)>,
+    /// A line of a drawing, such as a diagram: it makes sense only whole.
+    pub art: bool,
+    /// For a line of a list: how many lists deep it sits, counted from 0.
+    pub list: Option<u8>,
 }
 
 impl Line {
@@ -181,10 +188,12 @@ struct Ctx<'a> {
     list_depth: usize,
     /// Notes being embedded, outermost first, to stop a note embedding itself.
     embedding: Vec<PathBuf>,
+    /// Tables laid out so far.
+    tables: usize,
 }
 
 pub fn layout(blocks: &[Block], opts: &Options) -> Doc {
-    let mut ctx = Ctx { opts, doc: Doc::default(), list_depth: 0, embedding: Vec::new() };
+    let mut ctx = Ctx { opts, doc: Doc::default(), list_depth: 0, embedding: Vec::new(), tables: 0 };
     let lines = ctx.blocks(blocks, opts.width.max(8), false);
     let mut doc = ctx.doc;
     doc.lines = lines;
@@ -309,7 +318,8 @@ impl Ctx<'_> {
         let mut bar_style = style;
         bar_style.bold = false;
         let bar = Span::frame("┃ ", bar_style);
-        let mut out = vec![Line::of(vec![bar.clone(), Span::new(format!("{icon} {title}"), style)], src)];
+        let head = vec![bar.clone(), Span::frame(format!("{icon} "), style), Span::new(title, style)];
+        let mut out = vec![Line::of(head, src)];
         for mut line in inner {
             line.spans.insert(0, bar.clone());
             out.push(line);
@@ -341,7 +351,7 @@ impl Ctx<'_> {
         let rows = crate::mermaid::render(source)?;
         Some(
             rows.into_iter()
-                .map(|row| Line::of(vec![Span::frame("  ", t.text), Span::new(row, t.text)], src))
+                .map(|row| Line { art: true, ..Line::of(vec![Span::frame("  ", t.text), Span::new(row, t.text)], src) })
                 .collect(),
         )
     }
@@ -520,7 +530,7 @@ impl Ctx<'_> {
         self.doc.headings.truncate(kept.1);
         self.doc.notes.truncate(kept.2);
 
-        let bar = Span::new("▏ ", t.quote_bar);
+        let bar = Span::frame("▏ ", t.quote_bar);
         let mut title = Span::new(format!("↳ {name}"), t.muted);
         title.link = Some(self.link(url));
         let mut out = vec![Line::of(vec![bar.clone(), title], src)];
@@ -724,6 +734,8 @@ impl Ctx<'_> {
                 continue;
             }
             for (n, mut line) in lines.into_iter().enumerate() {
+                // A line that a list inside this item made sits one deeper.
+                line.list = Some(line.list.map_or(0, |depth| depth + 1));
                 if n == 0 {
                     line.spans.insert(0, Span::new(" ", t.text));
                     line.spans.insert(0, marker.clone());
@@ -745,6 +757,8 @@ impl Ctx<'_> {
         width: usize,
     ) -> Vec<Line> {
         let t = *self.theme();
+        let table = self.tables;
+        self.tables += 1;
         let cols = aligns.len();
         // Flatten every cell once; measure its natural and minimum widths.
         let mut cells: Vec<Vec<Vec<Atom>>> = Vec::new();
@@ -837,14 +851,14 @@ impl Ctx<'_> {
                 }
                 // Header is line 0, the delimiter line 1, rows follow.
                 let line_no = if r == 0 { src } else { src + r + 1 };
-                out.push(Line::of(merge(spans), line_no));
+                out.push(Line { row: Some((table, r)), ..Line::of(merge(spans), line_no) });
             }
             if r == 0 {
-                out.push(Line::of(separator("─┼─"), src + 1));
+                out.push(Line { row: Some((table, r)), ..Line::of(separator("─┼─"), src + 1) });
             } else if any_tall && r + 1 < wrapped.len() {
                 let mut sep = separator("─┼─");
                 sep[0].style = t.faint;
-                out.push(Line::of(sep, src + r + 1));
+                out.push(Line { row: Some((table, r)), ..Line::of(sep, src + r + 1) });
             }
         }
         out
@@ -862,7 +876,7 @@ pub fn layout_wide(block: &Block, opts: &Options) -> Vec<Line> {
         Block::Code { text, .. } => text.lines().map(str_width).max().unwrap_or(0) + 2,
         _ => 4000,
     };
-    let mut ctx = Ctx { opts, doc: Doc::default(), list_depth: 0, embedding: Vec::new() };
+    let mut ctx = Ctx { opts, doc: Doc::default(), list_depth: 0, embedding: Vec::new(), tables: 0 };
     ctx.block(block, width.max(opts.width), true)
 }
 

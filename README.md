@@ -128,6 +128,24 @@ The viewer takes the mouse, so a selection follows the document and not the scre
 
 What lands on the clipboard is the text, not the picture of it: a wrapped paragraph is one line again, a code block has no frame or padding, a quote has no bar, and table cells are separated by tabs, so a table pastes into a spreadsheet.
 
+Each kind of block copies as what it is:
+
+| Block | Copies as |
+| --- | --- |
+| paragraph, heading, quote, callout | its text, unwrapped, without bars or icons |
+| list | one item per line, with nested items indented |
+| code | the code, line for line |
+| table | rows of cells with tabs between; see below |
+| diagram | the whole drawing once the selection spans more than one of its lines; on one line, a label can be picked out |
+| maths | the formula as shown |
+| picture | the picture itself, or its description inside a longer selection |
+
+`Y` always gives the Markdown source instead: the Mermaid code of a diagram, the TeX of a formula, the pipes of a table.
+
+The zoomed view (`z`) selects the same way, which is how to reach a cell of a table too wide for the pane.
+
+Inside a table a selection goes by cells, not by lines of the screen. A drag within one cell selects its text, even where the cell wraps over several lines. A drag from one cell to another selects the block of whole cells between them: down a column, along a row, or a rectangle. A selection that runs from outside into a table takes whole rows.
+
 - `y` copies the selection again; `Y` copies the Markdown source of every block it touches. With nothing selected, `y` copies the block under the cursor and `Y` the whole document.
 - A selected picture is copied as a picture, so it pastes into a chat, a document or an image editor. `Y` copies its Markdown instead. Inside a longer selection a picture is its description. Pictures go through the desktop's own clipboard tool (`osascript`, `wl-copy` or `xclip`), because terminals have no common way to carry one, so this does not work over SSH.
 - `v` selects with the keyboard: it starts on the cursor's block, and `J` and `K` extend it.
@@ -148,6 +166,10 @@ For the terminal's own selection, hold Shift while dragging, or press `M` to han
 
 The tab status and restart use Rex's [program status](https://www.superlogical.com/rex/docs/build/program-status) and [program resume](https://www.superlogical.com/rex/docs/build/program-resume) protocols.
 
+## After an update
+
+A viewer that is open keeps running the build it started with. When a newer one is installed, its status bar says `new version (U)`: press `U` and it starts again in the same pane, on the same document and line. `trext ctl restart` does the same from outside.
+
 ## Steering a running viewer
 
 Each viewer listens on a Unix socket named after its Rex pane.
@@ -160,6 +182,7 @@ trext ctl toggle 14
 trext ctl status
 trext ctl changes
 trext ctl selection      # the text the reader has selected
+trext ctl restart        # start again in place, as the build installed now
 ```
 
 Without `--pane`, the command goes to the viewer started most recently. `trext --help` lists every command.

@@ -156,9 +156,19 @@ pub struct Theme {
     pub callouts: [Style; 5],
     pub cursor: Style,
     pub note: Style,
+    /// Only the background counts: it goes behind selected text.
+    pub selection: Style,
 }
 
 impl Theme {
+    /// A span's style when it is selected: its own colours on the
+    /// selection's background.
+    pub fn selected_over(&self, mut style: Style) -> Style {
+        style.bg = self.selection.bg;
+        style.reverse = self.selection.reverse;
+        style
+    }
+
     /// `colors` is the terminal's foreground and background when it reported
     /// them; `dark` is the best guess at the scheme otherwise.
     pub fn new(colors: Option<((u8, u8, u8), (u8, u8, u8))>, dark: bool) -> Theme {
@@ -215,6 +225,7 @@ impl Theme {
             ],
             cursor: s.fg(accent),
             note: s.fg(Color::Idx(3)),
+            selection: s.bg(tint(0.24)),
         }
     }
 
@@ -259,6 +270,7 @@ impl Theme {
             callouts: [s; 5],
             cursor: s,
             note: s,
+            selection: s.reverse(),
         }
     }
 }

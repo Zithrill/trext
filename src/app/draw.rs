@@ -5,7 +5,8 @@ use super::{App, Mode, display_name, file_name};
 use crate::NAME;
 use crate::diff;
 use crate::image;
-use crate::layout::{self, Draw, Line, Span};
+use crate::layout::{self, Draw, Line, Role, Span};
+use crate::select;
 use crate::style::Style;
 use crate::width::{str_width, truncate};
 use std::fmt::Write as _;
@@ -56,7 +57,10 @@ impl App {
             None
         };
         let commented = line.block.is_some_and(|b| self.comment_on(b).is_some());
-        let pointed = line.block.is_some() && line.block == self.cursor;
+        // A selected picture is marked here, since it cannot be tinted.
+        let picked = line.image.is_some_and(|(i, _)| self.selected_picture() == Some(i))
+            && self.mouse.selection.is_some_and(|s| index >= s.range().0.line && index <= s.range().1.line);
+        let pointed = picked || line.block.is_some() && line.block == self.cursor;
         let pointer: Option<(&str, Style)> = if commented {
             Some(("●", theme.note))
         } else if pointed {
@@ -95,8 +99,23 @@ impl App {
             let index = self.top + row;
             let Some(line) = self.doc.lines.get(index) else { continue };
             self.gutter(index, line, margin, out);
+            // The characters of this line that are selected.
+            let chosen =
+                self.mouse.selection.map(|s| s.range()).filter(|(a, b)| index >= a.line && index <= b.line).map(
+                    |(a, b)| {
+                        let first = if index == a.line { a.cell } else { 0 };
+                        let last = if index == b.line { b.cell } else { usize::MAX };
+                        select::char_range(line, first, last)
+                    },
+                );
             if let Some((image, image_row)) = line.image {
                 layout::write_spans(&line.spans, &Draw { skip: 0, max: width, links: None }, &|_, _| None, out);
+                // A selected picture shows the selection behind it.
+                if chosen.is_some() {
+                    theme.selected_over(theme.text).write_sgr(out);
+                    out.push_str(&" ".repeat(self.doc.images[image].cols));
+                    out.push_str("\x1b[0m");
+                }
                 let column = margin + line.width();
                 match bands.last_mut() {
                     Some(b) if b.0 == image && b.1 + b.2 == image_row && b.3 + b.2 == row => b.2 += 1,
@@ -112,13 +131,21 @@ impl App {
                 .map(|(i, h)| (h.start, h.start + h.len, i == self.current_hit))
                 .collect();
             let selected = self.selected_link;
+            let hovered = self.mouse.hover_link;
             let over = |at: usize, span: &Span| -> Option<Style> {
+                if chosen.is_some_and(|(from, to)| at >= from && at < to) && span.role != Role::Frame {
+                    return Some(theme.selected_over(span.style));
+                }
                 for &(from, to, current) in &hits {
                     if at >= from && at < to {
                         return Some(if current { theme.search_current } else { theme.search_hit });
                     }
                 }
-                (span.link.is_some() && span.link == selected).then_some(theme.selected)
+                if span.link.is_some() && span.link == selected {
+                    return Some(theme.selected);
+                }
+                // The link under the pointer stands out a little.
+                (span.link.is_some() && span.link == hovered).then(|| span.style.bold())
             };
             layout::write_spans(&line.spans, &Draw { skip: 0, max: width, links: Some(&self.doc.links) }, &over, out);
         }
@@ -249,7 +276,13 @@ impl App {
             ("J  K", "move the cursor to the next, previous block"),
             ("x  or return", "tick or untick the task under the cursor"),
             ("z  or return", "zoom a table or code block to full width"),
-            ("y", "copy the block"),
+            ("y  Y", "copy the block or selection; Y copies as Markdown"),
+            ("v", "select block by block with J and K"),
+            ("drag", "select text; it is copied when you let go"),
+            ("double, triple click", "select a word, a whole block"),
+            ("click", "follow a link, tick a task, select a picture"),
+            ("right-click", "copy the selection, picture or link under it"),
+            ("M", "give the mouse back to the terminal, or take it"),
             ("e", "open your editor at this line"),
             ("c  C", "comment on the block; send the comments to the agent"),
             ("", ""),
@@ -265,17 +298,20 @@ impl App {
         ];
         let theme = self.theme;
         let pad = " ".repeat(margin);
+        // In a short pane the blank lines between groups go first.
+        let tight = KEYS.len() + 4 > rows;
+        let keys: Vec<&(&str, &str)> = KEYS.iter().filter(|k| !(tight && k.0.is_empty())).collect();
         for row in 0..rows {
             let _ = write!(out, "\x1b[{};1H\x1b[0m\x1b[2K{pad}", row + 1);
             if row == 0 {
                 theme.h1.write_sgr(out);
                 let _ = write!(out, "{NAME} keys\x1b[0m");
-            } else if let Some((keys, what)) = row.checked_sub(2).and_then(|i| KEYS.get(i)) {
+            } else if let Some((keys, what)) = row.checked_sub(2).and_then(|i| keys.get(i)) {
                 theme.h3.write_sgr(out);
                 let _ = write!(out, "{keys:<20}\x1b[0m");
                 theme.text.write_sgr(out);
                 let _ = write!(out, "{what}\x1b[0m");
-            } else if row == KEYS.len() + 3 {
+            } else if row == keys.len() + 3 {
                 theme.muted.write_sgr(out);
                 out.push_str("Any key closes this.\x1b[0m");
             }

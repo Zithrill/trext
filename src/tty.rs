@@ -41,7 +41,12 @@ const TCSAFLUSH: c_int = 2;
 /// Alternate screen, no cursor, no line wrap, wheel as arrow keys, and
 /// notices when the colour scheme or the pane's focus changes.
 const ENTER: &str = "\x1b[?1049h\x1b[?25l\x1b[?7l\x1b[?1007h\x1b[?2031h\x1b[?1004h";
-const LEAVE: &str = "\x1b_Ga=d,d=A,q=2\x1b\\\x1b[?1004l\x1b[?2031l\x1b[?7h\x1b[0m\x1b[?25h\x1b[?1049l";
+/// Also gives back the mouse and the terminal's own pointer, in case the
+/// viewer had them.
+const LEAVE: &str = "\x1b_Ga=d,d=A,q=2\x1b\\\x1b[?1003l\x1b[?1006l\x1b]22;text\x1b\\\x1b[?1004l\x1b[?2031l\x1b[?7h\x1b[0m\x1b[?25h\x1b[?1049l";
+/// Reports of every button, wheel and movement, with coordinates as text.
+const MOUSE_ON: &str = "\x1b[?1003h\x1b[?1006h";
+const MOUSE_OFF: &str = "\x1b[?1003l\x1b[?1006l";
 
 static SAVED: Mutex<Option<(File, Termios)>> = Mutex::new(None);
 
@@ -104,6 +109,11 @@ impl Tty {
         self.file.flush()
     }
 
+    /// Takes the mouse from the terminal, or gives it back.
+    pub fn mouse(&mut self, on: bool) -> io::Result<()> {
+        self.write(if on { MOUSE_ON } else { MOUSE_OFF })
+    }
+
     pub fn reader(&self) -> io::Result<File> {
         self.file.try_clone()
     }
@@ -157,6 +167,52 @@ pub enum Input {
     Focus(bool),
     /// One of the terminal's palette colours.
     Palette(u8, (u8, u8, u8)),
+    Mouse(Mouse),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MouseKind {
+    Press,
+    Release,
+    /// Movement with a button held.
+    Drag,
+    /// Movement with none held.
+    Move,
+    WheelUp,
+    WheelDown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mouse {
+    pub kind: MouseKind,
+    /// 0 is the left button, 1 the middle, 2 the right.
+    pub button: u8,
+    /// The cell, counted from 0 at the top left.
+    pub x: usize,
+    pub y: usize,
+    pub shift: bool,
+}
+
+/// A mouse report in the SGR form: `CSI < buttons ; column ; row M`, or `m`
+/// for a release.
+fn mouse(params: &str, last: u8) -> Option<Input> {
+    let mut parts = params.strip_prefix('<')?.split(';').map(|p| p.parse::<usize>().ok());
+    let (code, x, y) = (parts.next()??, parts.next()??, parts.next()??);
+    let button = (code & 3) as u8;
+    let kind = if code & 64 != 0 {
+        match button {
+            0 => MouseKind::WheelUp,
+            1 => MouseKind::WheelDown,
+            _ => return None,
+        }
+    } else if code & 32 != 0 {
+        if button == 3 { MouseKind::Move } else { MouseKind::Drag }
+    } else if last == b'M' {
+        MouseKind::Press
+    } else {
+        MouseKind::Release
+    };
+    Some(Input::Mouse(Mouse { kind, button, x: x.saturating_sub(1), y: y.saturating_sub(1), shift: code & 4 != 0 }))
 }
 
 /// Decodes everything complete in `buf` and leaves an unfinished escape
@@ -255,6 +311,9 @@ pub fn parse_input(buf: &mut Vec<u8>) -> Vec<Input> {
 }
 
 fn csi(params: &str, last: u8) -> Option<Input> {
+    if params.starts_with('<') && matches!(last, b'M' | b'm') {
+        return mouse(params, last);
+    }
     let key = match last {
         b'A' => Key::Up,
         b'B' => Key::Down,
@@ -316,6 +375,33 @@ fn osc(text: &str) -> Option<Input> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mouse_reports() {
+        let mut buf = b"\x1b[<0;10;5M\x1b[<32;12;6M\x1b[<0;12;6m\x1b[<35;1;1M\x1b[<65;3;4M\x1b[<4;2;2M".to_vec();
+        let got: Vec<Mouse> = parse_input(&mut buf)
+            .into_iter()
+            .map(|i| match i {
+                Input::Mouse(m) => m,
+                other => panic!("not a mouse report: {other:?}"),
+            })
+            .collect();
+        assert!(buf.is_empty());
+        let kinds: Vec<MouseKind> = got.iter().map(|m| m.kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                MouseKind::Press,
+                MouseKind::Drag,
+                MouseKind::Release,
+                MouseKind::Move,
+                MouseKind::WheelDown,
+                MouseKind::Press
+            ]
+        );
+        assert_eq!((got[0].x, got[0].y, got[0].button, got[0].shift), (9, 4, 0, false));
+        assert!(got[5].shift);
+    }
 
     #[test]
     fn decodes_keys_and_reports() {

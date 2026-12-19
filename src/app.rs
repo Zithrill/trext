@@ -4,6 +4,7 @@
 
 mod actions;
 mod draw;
+mod mouse;
 
 use crate::config::{self, Remote, Settings};
 use crate::ctl::{self, Event};
@@ -44,6 +45,8 @@ pub struct Config {
     pub url: Option<String>,
     /// `--remote` or `--no-remote`, overriding the settings file for this run.
     pub remote: Option<bool>,
+    /// `false` leaves the mouse to the terminal, whatever the settings say.
+    pub mouse: bool,
 }
 
 enum Mode {
@@ -137,6 +140,7 @@ struct App {
     sent: HashMap<u64, u32>,
     had_images: bool,
     settings: Settings,
+    mouse: mouse::MouseState,
     /// The font for large headings, and the palette colours to draw them in.
     heading_font: Option<std::rc::Rc<crate::font::Font>>,
     palette: HashMap<u8, (u8, u8, u8)>,
@@ -238,6 +242,7 @@ pub fn run(config: Config) -> Result<(), String> {
         sent: HashMap::new(),
         had_images: false,
         settings: config::load(),
+        mouse: mouse::MouseState::new(false),
         heading_font: None,
         palette: HashMap::new(),
         origin: None,
@@ -249,6 +254,10 @@ pub fn run(config: Config) -> Result<(), String> {
         dirty: true,
         quit: false,
     };
+    if app.settings.mouse && app.config.mouse {
+        app.mouse.on = true;
+        let _ = app.tty.mouse(true);
+    }
     if app.settings.big_headings {
         app.heading_font = crate::font::find(app.settings.heading_font.as_deref()).map(std::rc::Rc::new);
     }
@@ -454,7 +463,12 @@ impl App {
     fn relayout(&mut self) {
         let anchor = self.doc.lines.get(self.top).map(|l| l.src);
         let cursor_src = self.cursor.and_then(|c| self.doc.blocks.get(c)).map(|b| b.src);
-        self.doc = layout::layout(&self.blocks, &self.layout_options());
+        let doc = layout::layout(&self.blocks, &self.layout_options());
+        // A selection points at rendered lines, so it lasts only while they do.
+        if doc.lines != self.doc.lines {
+            self.mouse.reset();
+        }
+        self.doc = doc;
 
         self.block_lines = vec![(usize::MAX, 0); self.doc.blocks.len()];
         for (i, line) in self.doc.lines.iter().enumerate() {
@@ -638,6 +652,7 @@ impl App {
             self.message = None;
             self.dirty = true;
         }
+        self.drag_tick();
         self.report_to_rex();
     }
 
@@ -1006,6 +1021,7 @@ impl App {
                     self.unseen = false;
                 }
             }
+            Input::Mouse(mouse) => self.mouse(mouse),
             Input::Key(key) => {
                 self.dirty = true;
                 self.unseen = false;
@@ -1044,8 +1060,16 @@ impl App {
             Key::Char('G') | Key::End => self.scroll_to(usize::MAX),
             Key::Char('}') => self.jump_heading(true),
             Key::Char('{') => self.jump_heading(false),
-            Key::Char('J') => self.move_cursor(true),
-            Key::Char('K') => self.move_cursor(false),
+            Key::Char('J') => {
+                self.move_cursor(true);
+                self.extend_visual();
+            }
+            Key::Char('K') => {
+                self.move_cursor(false);
+                self.extend_visual();
+            }
+            Key::Char('v') => self.toggle_visual(),
+            Key::Char('M') => self.toggle_mouse(),
             Key::Char('/') => self.mode = Mode::Search(String::new()),
             Key::Char('n') => self.next_hit(true),
             Key::Char('N') => self.next_hit(false),
@@ -1062,7 +1086,16 @@ impl App {
             }
             Key::Char('x') => self.toggle_task(),
             Key::Char('z') => self.zoom(),
-            Key::Char('y') => self.copy_block(),
+            Key::Char('y') => {
+                if !self.copy_selection(false) {
+                    self.copy_block();
+                }
+            }
+            Key::Char('Y') => {
+                if !self.copy_selection(true) {
+                    self.copy_document();
+                }
+            }
             Key::Char('e') => self.open_editor(),
             Key::Char('c') => self.start_comment(),
             Key::Char('C') => self.send_comments(),
@@ -1096,6 +1129,8 @@ impl App {
                 self.selected_link = None;
                 self.cursor = None;
                 self.message = None;
+                self.mouse.selection = None;
+                self.mouse.visual = None;
             }
             _ => {}
         }
@@ -1272,6 +1307,11 @@ impl App {
                 self.mark_read();
                 ok()
             }
+            // What the reader has selected, as text or as its Markdown.
+            "selection" => {
+                let text = if arg == "markdown" { self.selected_source() } else { self.selected_text() };
+                format!("ok\n{text}")
+            }
             "changes" => {
                 let mut out = ok();
                 for &line in &self.changes {
@@ -1283,7 +1323,7 @@ impl App {
                 let file = self.path.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "-".into());
                 let tasks: Vec<bool> = self.doc.blocks.iter().filter_map(|b| b.task).collect();
                 format!(
-                    "ok\tfile={file}\tline={}\tlines={}\tpercent={}\theadings={}\tfollow={}\tpinned={}\tchanges={}\ttasks={}/{}\tcomments={}",
+                    "ok\tfile={file}\tline={}\tlines={}\tpercent={}\theadings={}\tfollow={}\tpinned={}\tchanges={}\ttasks={}/{}\tcomments={}\tselected={}",
                     self.top_source_line() + 1,
                     self.source.lines().count(),
                     self.percent(),
@@ -1294,6 +1334,7 @@ impl App {
                     tasks.iter().filter(|t| **t).count(),
                     tasks.len(),
                     self.comments.len(),
+                    self.selected_text().chars().count(),
                 )
             }
             "outline" => {

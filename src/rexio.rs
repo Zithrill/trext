@@ -114,6 +114,32 @@ if err ~= nil then error(err, 0) end
     }
 }
 
+/// Puts a PNG picture on the desktop's clipboard, as a picture. Terminals
+/// have no common way to do this, so it goes through the desktop's own tool.
+pub fn copy_image(png: &std::path::Path) -> Result<(), String> {
+    if std::env::var_os("SSH_CONNECTION").is_some() {
+        return Err("a picture cannot be copied over SSH".into());
+    }
+    let run = |cmd: &mut Command| {
+        let status = cmd.stdout(Stdio::null()).stderr(Stdio::null()).status();
+        matches!(status, Ok(s) if s.success())
+    };
+    let done = if cfg!(target_os = "macos") {
+        // The path is passed as an argument, never spliced into the script.
+        run(command("/usr/bin/osascript")
+            .args(["-e", "on run argv", "-e"])
+            .arg("set the clipboard to (read (POSIX file (item 1 of argv)) as «class PNGf»)")
+            .args(["-e", "end run"])
+            .arg(png)
+            .stdin(Stdio::null()))
+    } else {
+        let file = || std::fs::File::open(png).map(Stdio::from).unwrap_or_else(|_| Stdio::null());
+        run(command("wl-copy").args(["--type", "image/png"]).stdin(file()))
+            || run(command("xclip").args(["-selection", "clipboard", "-t", "image/png"]).stdin(file()))
+    };
+    if done { Ok(()) } else { Err("no tool here could put a picture on the clipboard".into()) }
+}
+
 /// The escape sequence that puts text on the clipboard (OSC 52). It also
 /// hands the text to the desktop's own copy tool when there is one, because
 /// a terminal may ignore the sequence from a pane that is not focused.

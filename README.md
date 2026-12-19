@@ -105,11 +105,36 @@ To have the preview follow what the agent writes, add this hook to `~/.claude/se
 | --- | --- |
 | `x` or Return | ticks or unticks a task |
 | `y` | copies the block (a code block's code, otherwise its Markdown) |
+| `z` or Return | opens a table or code block at full width |
 | `e` | opens your editor at that line, in a pane below |
 | `c` | adds a comment for the agent; `C` sends them all |
 | `E` | exports the document to HTML and opens it in the browser |
 
 Ticking a task edits the file. The edit is refused if the file changed since the viewer read it, and the file is replaced in one step.
+
+## Selecting and copying
+
+The viewer takes the mouse, so a selection follows the document and not the screen.
+
+| Mouse | Does |
+| --- | --- |
+| drag | selects text; it is copied when you let go |
+| double-click, triple-click | selects a word, a whole block (a paragraph, a code block, a table) |
+| drag to the top or bottom edge | scrolls, and the selection grows with it |
+| click | follows a link, ticks a task, selects a picture, or points the cursor at a block |
+| double-click a picture | opens it in its own app |
+| right-click | copies what is under the pointer: the selection, a picture, or a link's address |
+| wheel | scrolls |
+
+What lands on the clipboard is the text, not the picture of it: a wrapped paragraph is one line again, a code block has no frame or padding, a quote has no bar, and table cells are separated by tabs, so a table pastes into a spreadsheet.
+
+- `y` copies the selection again; `Y` copies the Markdown source of every block it touches. With nothing selected, `y` copies the block under the cursor and `Y` the whole document.
+- A selected picture is copied as a picture, so it pastes into a chat, a document or an image editor. `Y` copies its Markdown instead. Inside a longer selection a picture is its description. Pictures go through the desktop's own clipboard tool (`osascript`, `wl-copy` or `xclip`), because terminals have no common way to carry one, so this does not work over SSH.
+- `v` selects with the keyboard: it starts on the cursor's block, and `J` and `K` extend it.
+- The pointer is a hand over links and task boxes, a text cursor over text, and an arrow elsewhere, where the terminal supports pointer shapes (OSC 22).
+- `trext ctl selection` prints what is selected, so an agent can be asked about "this".
+
+For the terminal's own selection, hold Shift while dragging, or press `M` to hand the mouse back (`M` again takes it). `--no-mouse`, or `mouse = off` in the settings, starts that way. `copy_on_select = off` stops the copy on release.
 
 ## Beside an agent
 
@@ -134,6 +159,7 @@ trext ctl line 120
 trext ctl toggle 14
 trext ctl status
 trext ctl changes
+trext ctl selection      # the text the reader has selected
 ```
 
 Without `--pane`, the command goes to the viewer started most recently. `trext --help` lists every command.
@@ -158,6 +184,8 @@ remote_hosts = example.com, .githubusercontent.com   # load without asking
 remote_max_bytes = 8000000
 big_headings = on       # draw # and ## headings large
 heading_font = /path/to/font.ttf   # a TrueType font with glyph outlines
+mouse = on              # select in the document, click links and tasks
+copy_on_select = on     # copy a selection when the mouse button is let go
 ```
 
 ## No dependencies
@@ -179,6 +207,7 @@ The parser covers the Markdown people write. It does not aim to pass the CommonM
 | `src/layout.rs` | the tree to lines of styled text at a given width |
 | `src/app.rs`, `src/app/` | the viewer: state and keys, drawing, actions |
 | `src/ctl.rs` | the control socket and its client |
+| `src/select.rs`, `src/app/mouse.rs` | selection in document coordinates; the mouse |
 | `src/diff.rs`, `src/edit.rs` | changes since last read; guarded edits |
 | `src/remote.rs`, `src/config.rs` | fetching, and the settings that allow it |
 | `src/wiki.rs`, `src/export.rs` | wiki links and backlinks; HTML export |

@@ -23,6 +23,15 @@ rex do markdown_preview file=/absolute/path/plan.md focus=false
 
 Show a document when the user will want to read it: a plan before you act on it, a report when you finish. Do not open the viewer for files they did not ask about, such as a README you touched in passing.
 
+## What the user has selected
+
+```sh
+trext ctl selection            # the text selected in the viewer, or nothing
+trext ctl selection markdown   # the Markdown source of the blocks it touches
+```
+
+When the user says "this", "this part" or "the selected bit" about a document in the viewer, read the selection first.
+
 ## Point at something
 
 `trext ctl` talks to the viewer started most recently. Add `--pane ID` (a Rex block ID) to pick one.

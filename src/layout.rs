@@ -11,17 +11,46 @@ use crate::wiki;
 use std::collections::HashMap;
 use std::path::PathBuf;
 
+/// What a span is, when text is selected and copied.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Role {
+    /// Text of the document.
+    #[default]
+    Text,
+    /// Decoration: margins, bars, borders and padding. Never selected.
+    Frame,
+    /// The gap between two table cells. Copied as a tab.
+    Sep,
+}
+
+/// How a rendered line joins the one after it, when both are copied.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Join {
+    /// A real line break.
+    #[default]
+    Break,
+    /// The line was wrapped at a space: the two are one line of text.
+    Space,
+    /// The line was cut mid-word: the two join with nothing between.
+    Tight,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Span {
     pub text: String,
     pub style: Style,
     /// Index into `Doc::links`.
     pub link: Option<usize>,
+    pub role: Role,
 }
 
 impl Span {
     fn new(text: impl Into<String>, style: Style) -> Span {
-        Span { text: text.into(), style, link: None }
+        Span { text: text.into(), style, link: None, role: Role::Text }
+    }
+
+    fn frame(text: impl Into<String>, style: Style) -> Span {
+        Span { role: Role::Frame, ..Span::new(text, style) }
     }
 }
 
@@ -36,6 +65,9 @@ pub struct Line {
     pub heading: Option<usize>,
     /// Index into `Doc::blocks`: the block this line belongs to.
     pub block: Option<usize>,
+    pub join: Join,
+    /// For a row of an image: the text it stands for when copied.
+    pub copy: Option<String>,
 }
 
 impl Line {
@@ -68,6 +100,9 @@ pub struct Link {
 pub struct Image {
     pub info: ImageInfo,
     pub cols: usize,
+    /// A heading drawn as a picture, which copies as its text; not a
+    /// picture from the document.
+    pub heading: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -226,7 +261,7 @@ impl Ctx<'_> {
             Block::Footnote { number, blocks, .. } => self.footnote(*number, blocks, width),
             Block::List { ordered, start, tight, items, .. } => self.list(*ordered, *start, *tight, items, width),
             Block::Table { aligns, head, rows, line } => self.table(aligns, head, rows, *line, width),
-            Block::Rule { line } => vec![Line::of(vec![Span::new("─".repeat(width), self.theme().rule)], *line)],
+            Block::Rule { line } => vec![Line::of(vec![Span::frame("─".repeat(width), self.theme().rule)], *line)],
         };
         if let Some((kind, src, keep)) = leaf {
             let id = self.doc.blocks.len();
@@ -244,7 +279,7 @@ impl Ctx<'_> {
         let t = *self.theme();
         let inner = self.blocks(blocks, width.saturating_sub(2).max(8), false);
         let Some(callout) = callout else {
-            let bar = Span::new("│ ", t.quote_bar);
+            let bar = Span::frame("│ ", t.quote_bar);
             return inner
                 .into_iter()
                 .map(|mut l| {
@@ -273,7 +308,7 @@ impl Ctx<'_> {
         };
         let mut bar_style = style;
         bar_style.bold = false;
-        let bar = Span::new("┃ ", bar_style);
+        let bar = Span::frame("┃ ", bar_style);
         let mut out = vec![Line::of(vec![bar.clone(), Span::new(format!("{icon} {title}"), style)], src)];
         for mut line in inner {
             line.spans.insert(0, bar.clone());
@@ -293,7 +328,7 @@ impl Ctx<'_> {
         }
         for (n, line) in lines.iter_mut().enumerate() {
             let lead =
-                if n == 0 { Span::new(marker.clone(), t.function) } else { Span::new(" ".repeat(indent), t.text) };
+                if n == 0 { Span::new(marker.clone(), t.function) } else { Span::frame(" ".repeat(indent), t.text) };
             line.spans.insert(0, lead);
         }
         lines
@@ -304,7 +339,11 @@ impl Ctx<'_> {
     fn diagram(&mut self, source: &str, src: usize) -> Option<Vec<Line>> {
         let t = *self.theme();
         let rows = crate::mermaid::render(source)?;
-        Some(rows.into_iter().map(|row| Line::of(vec![Span::new("  ", t.text), Span::new(row, t.text)], src)).collect())
+        Some(
+            rows.into_iter()
+                .map(|row| Line::of(vec![Span::frame("  ", t.text), Span::new(row, t.text)], src))
+                .collect(),
+        )
     }
 
     fn math(&mut self, tex: &str, src: usize) -> Vec<Line> {
@@ -312,7 +351,7 @@ impl Ctx<'_> {
         math::to_unicode(tex)
             .into_iter()
             .enumerate()
-            .map(|(i, text)| Line::of(vec![Span::new("    ", t.text), Span::new(text, t.math)], src + 1 + i))
+            .map(|(i, text)| Line::of(vec![Span::frame("    ", t.text), Span::new(text, t.math)], src + 1 + i))
             .collect()
     }
 
@@ -332,13 +371,18 @@ impl Ctx<'_> {
         let plain = inlines.iter().all(|i| matches!(i, Inline::Text(_)));
         let art = if plain { self.heading_image(level, &text, width) } else { None };
         let mut lines: Vec<Line> = match art {
-            Some((image, rows)) => {
-                (0..rows).map(|row| Line { src, image: Some((image, row)), ..Line::default() }).collect()
-            }
+            Some((image, rows)) => (0..rows)
+                .map(|row| Line {
+                    src,
+                    image: Some((image, row)),
+                    copy: (row == 0).then(|| text.clone()),
+                    ..Line::default()
+                })
+                .collect(),
             None => {
                 let mut atoms = Vec::new();
                 self.atoms(inlines, style, None, true, &mut atoms);
-                wrap(atoms, width).into_iter().map(|(spans, _)| Line::of(spans, src)).collect()
+                wrap(atoms, width).into_iter().map(|(spans, _, join)| Line { join, ..Line::of(spans, src) }).collect()
             }
         };
         if lines.is_empty() {
@@ -346,8 +390,8 @@ impl Ctx<'_> {
         }
         lines[0].heading = Some(index);
         match level {
-            1 => lines.push(Line::of(vec![Span::new("━".repeat(width), style_fg(t.rule, t.h1))], src)),
-            2 => lines.push(Line::of(vec![Span::new("─".repeat(width), t.rule)], src)),
+            1 => lines.push(Line::of(vec![Span::frame("━".repeat(width), style_fg(t.rule, t.h1))], src)),
+            2 => lines.push(Line::of(vec![Span::frame("─".repeat(width), t.rule)], src)),
             _ => {}
         }
         // Extra air above a major heading.
@@ -393,7 +437,7 @@ impl Ctx<'_> {
             return None;
         }
         let info = ImageInfo { png: file, width: w as u32, height: h as u32, key };
-        self.doc.images.push(Image { info, cols });
+        self.doc.images.push(Image { info, cols, heading: true });
         Some((self.doc.images.len() - 1, ROWS))
     }
 
@@ -418,8 +462,13 @@ impl Ctx<'_> {
                     out.extend(lines);
                     continue;
                 }
-                if let Some(rows) = self.image_rows(url, width, src + breaks_before) {
+                if let Some(mut rows) = self.image_rows(url, width, src + breaks_before) {
                     flush(&mut pending, &mut out, width, src);
+                    // In copied text a picture is its description, or its name.
+                    let name = url.rsplit('/').next().unwrap_or(url);
+                    if let Some(first) = rows.first_mut() {
+                        first.copy = Some(if alt.is_empty() { name.to_string() } else { alt.to_string() });
+                    }
                     out.extend(rows);
                     continue;
                 }
@@ -535,7 +584,7 @@ impl Ctx<'_> {
             rows = rows_for(cols).min(max_rows);
         }
         let index = self.doc.images.iter().position(|i| i.info == info && i.cols == cols).unwrap_or_else(|| {
-            self.doc.images.push(Image { info, cols });
+            self.doc.images.push(Image { info, cols, heading: false });
             self.doc.images.len() - 1
         });
         Some(
@@ -585,7 +634,7 @@ impl Ctx<'_> {
                 }
                 Inline::Footnote(number) => {
                     let id = self.link(&format!("#^{number}"));
-                    let span = Span { text: superscript(*number), style: t.function, link: Some(id) };
+                    let span = Span { link: Some(id), ..Span::new(superscript(*number), t.function) };
                     match out.last_mut() {
                         Some(Atom::Word(spans)) => spans.push(span),
                         _ => out.push(Atom::Word(vec![span])),
@@ -603,7 +652,7 @@ impl Ctx<'_> {
         let base = t.code_block;
         let mut out = Vec::new();
         if self.opts.color {
-            out.push(Line::of(vec![Span::new("▄".repeat(width), t.code_edge)], src));
+            out.push(Line::of(vec![Span::frame("▄".repeat(width), t.code_edge)], src));
         }
         for (i, runs) in highlight::highlight(lang, text).into_iter().enumerate() {
             let spans: Vec<Span> = runs
@@ -627,19 +676,23 @@ impl Ctx<'_> {
                 .collect();
             let mut rows = hard_wrap(spans, inner);
             if rows.is_empty() {
-                rows.push(Vec::new());
+                // An empty span keeps a blank line of code a line of text.
+                rows.push(vec![Span::new("", base)]);
             }
-            for row in rows {
+            let last = rows.len() - 1;
+            for (n, row) in rows.into_iter().enumerate() {
                 let used: usize = row.iter().map(|s| str_width(&s.text)).sum();
-                let mut spans = vec![Span::new(" ", base)];
+                let mut spans = vec![Span::frame(" ", base)];
                 spans.extend(row);
-                spans.push(Span::new(" ".repeat(inner.saturating_sub(used) + 1), base));
-                // Fenced code starts one line below its fence.
-                out.push(Line::of(merge(spans), src + 1 + i));
+                spans.push(Span::frame(" ".repeat(inner.saturating_sub(used) + 1), base));
+                // Fenced code starts one line below its fence. A long line
+                // cut to fit is still one line when copied.
+                let join = if n < last { Join::Tight } else { Join::Break };
+                out.push(Line { join, ..Line::of(merge(spans), src + 1 + i) });
             }
         }
         if self.opts.color {
-            out.push(Line::of(vec![Span::new("▀".repeat(width), t.code_edge)], src));
+            out.push(Line::of(vec![Span::frame("▀".repeat(width), t.code_edge)], src));
         }
         out
     }
@@ -675,7 +728,7 @@ impl Ctx<'_> {
                     line.spans.insert(0, Span::new(" ", t.text));
                     line.spans.insert(0, marker.clone());
                 } else {
-                    line.spans.insert(0, Span::new(" ".repeat(indent), t.text));
+                    line.spans.insert(0, Span::frame(" ".repeat(indent), t.text));
                 }
                 out.push(line);
             }
@@ -743,7 +796,7 @@ impl Ctx<'_> {
                 }
                 s.push_str(&"─".repeat(*w));
             }
-            vec![Span::new(s, t.table_border)]
+            vec![Span::frame(s, t.table_border)]
         };
 
         let wrapped: Vec<Vec<Vec<Vec<Span>>>> = cells
@@ -751,7 +804,7 @@ impl Ctx<'_> {
             .map(|row| {
                 row.into_iter()
                     .enumerate()
-                    .map(|(c, atoms)| wrap(atoms, widths[c]).into_iter().map(|(spans, _)| spans).collect())
+                    .map(|(c, atoms)| wrap(atoms, widths[c]).into_iter().map(|(spans, _, _)| spans).collect())
                     .collect()
             })
             .collect();
@@ -764,7 +817,7 @@ impl Ctx<'_> {
                 let mut spans = Vec::new();
                 for (c, cell) in row.iter().enumerate() {
                     if c > 0 {
-                        spans.push(Span::new(" │ ", t.table_border));
+                        spans.push(Span { role: Role::Sep, ..Span::new(" │ ", t.table_border) });
                     }
                     let content = cell.get(n).cloned().unwrap_or_default();
                     let used: usize = content.iter().map(|s| str_width(&s.text)).sum();
@@ -775,11 +828,11 @@ impl Ctx<'_> {
                         Align::Center => (pad / 2, pad - pad / 2),
                     };
                     if before > 0 {
-                        spans.push(Span::new(" ".repeat(before), t.text));
+                        spans.push(Span::frame(" ".repeat(before), t.text));
                     }
                     spans.extend(content);
                     if after > 0 && c + 1 < cols {
-                        spans.push(Span::new(" ".repeat(after), t.text));
+                        spans.push(Span::frame(" ".repeat(after), t.text));
                     }
                 }
                 // Header is line 0, the delimiter line 1, rows follow.
@@ -823,8 +876,8 @@ fn flush(pending: &mut Vec<Atom>, out: &mut Vec<Line>, width: usize, src: usize)
     if pending.is_empty() {
         return;
     }
-    for (spans, offset) in wrap(std::mem::take(pending), width) {
-        out.push(Line::of(spans, src + offset));
+    for (spans, offset, join) in wrap(std::mem::take(pending), width) {
+        out.push(Line { join, ..Line::of(spans, src + offset) });
     }
 }
 
@@ -834,7 +887,7 @@ fn push_text(text: &str, style: Style, link: Option<usize>, out: &mut Vec<Atom>)
         if word.is_empty() {
             return;
         }
-        let span = Span { text: std::mem::take(word), style, link };
+        let span = Span { link, ..Span::new(std::mem::take(word), style) };
         // A word continues across a change of style, as in `**bo**ld`.
         if let Some(Atom::Word(spans)) = out.last_mut() {
             spans.push(span);
@@ -857,9 +910,9 @@ fn push_text(text: &str, style: Style, link: Option<usize>, out: &mut Vec<Atom>)
 
 /// Greedy word wrap. Each line comes with the number of source line breaks
 /// that precede it, so a wrapped paragraph still maps back to its source.
-fn wrap(atoms: Vec<Atom>, width: usize) -> Vec<(Vec<Span>, usize)> {
+fn wrap(atoms: Vec<Atom>, width: usize) -> Vec<(Vec<Span>, usize, Join)> {
     let width = width.max(1);
-    let mut lines: Vec<(Vec<Span>, usize)> = Vec::new();
+    let mut lines: Vec<(Vec<Span>, usize, Join)> = Vec::new();
     let mut cur: Vec<Span> = Vec::new();
     let mut cur_w = 0;
     let mut space: Option<Span> = None;
@@ -873,11 +926,11 @@ fn wrap(atoms: Vec<Atom>, width: usize) -> Vec<(Vec<Span>, usize)> {
                     newlines += 1;
                 }
                 if cur_w > 0 {
-                    space = Some(Span { text: " ".into(), style, link });
+                    space = Some(Span { link, ..Span::new(" ", style) });
                 }
             }
             Atom::Break => {
-                lines.push((merge(std::mem::take(&mut cur)), line_start));
+                lines.push((merge(std::mem::take(&mut cur)), line_start, Join::Break));
                 cur_w = 0;
                 space = None;
                 newlines += 1;
@@ -886,7 +939,8 @@ fn wrap(atoms: Vec<Atom>, width: usize) -> Vec<(Vec<Span>, usize)> {
             Atom::Word(spans) => {
                 let w: usize = spans.iter().map(|s| str_width(&s.text)).sum();
                 if cur_w > 0 && cur_w + 1 + w > width {
-                    lines.push((merge(std::mem::take(&mut cur)), line_start));
+                    let join = if space.is_some() { Join::Space } else { Join::Tight };
+                    lines.push((merge(std::mem::take(&mut cur)), line_start, join));
                     cur_w = 0;
                     space = None;
                     line_start = newlines;
@@ -899,7 +953,7 @@ fn wrap(atoms: Vec<Atom>, width: usize) -> Vec<(Vec<Span>, usize)> {
                     let mut rows = hard_wrap(spans, width);
                     let last = rows.pop().unwrap_or_default();
                     for row in rows {
-                        lines.push((merge(row), line_start));
+                        lines.push((merge(row), line_start, Join::Tight));
                     }
                     cur_w = last.iter().map(|s| str_width(&s.text)).sum();
                     cur = last;
@@ -915,7 +969,7 @@ fn wrap(atoms: Vec<Atom>, width: usize) -> Vec<(Vec<Span>, usize)> {
         }
     }
     if !cur.is_empty() {
-        lines.push((merge(cur), line_start));
+        lines.push((merge(cur), line_start, Join::Break));
     }
     lines
 }
@@ -926,13 +980,14 @@ fn hard_wrap(spans: Vec<Span>, width: usize) -> Vec<Vec<Span>> {
     let mut rows: Vec<Vec<Span>> = Vec::new();
     let mut row: Vec<Span> = Vec::new();
     let mut used = 0;
-    for span in spans {
+    for mut span in spans {
+        let text = std::mem::take(&mut span.text);
         let mut piece = String::new();
-        for c in span.text.chars() {
+        for c in text.chars() {
             let w = char_width(c);
             if used + w > width {
                 if !piece.is_empty() {
-                    row.push(Span { text: std::mem::take(&mut piece), style: span.style, link: span.link });
+                    row.push(Span { text: std::mem::take(&mut piece), ..span.clone() });
                 }
                 rows.push(std::mem::take(&mut row));
                 used = 0;
@@ -941,7 +996,7 @@ fn hard_wrap(spans: Vec<Span>, width: usize) -> Vec<Vec<Span>> {
             used += w;
         }
         if !piece.is_empty() {
-            row.push(Span { text: piece, style: span.style, link: span.link });
+            row.push(Span { text: piece, ..span });
         }
     }
     if !row.is_empty() {
@@ -955,7 +1010,9 @@ fn merge(spans: Vec<Span>) -> Vec<Span> {
     let mut out: Vec<Span> = Vec::with_capacity(spans.len());
     for s in spans {
         match out.last_mut() {
-            Some(last) if last.style == s.style && last.link == s.link => last.text.push_str(&s.text),
+            Some(last) if last.style == s.style && last.link == s.link && last.role == s.role => {
+                last.text.push_str(&s.text)
+            }
             _ => out.push(s),
         }
     }

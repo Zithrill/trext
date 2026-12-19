@@ -16,6 +16,7 @@ mod md;
 mod mermaid;
 mod remote;
 mod rexio;
+mod select;
 mod sha256;
 mod style;
 mod tty;
@@ -53,6 +54,7 @@ Options:
   --no-remote      never touch the network, for this run
   --remote-images  with --export: let the page load remote images
   --no-follow      do not scroll to the part of the file that changed
+  --no-mouse       leave the mouse to the terminal (in the viewer, M switches)
   --line N         start at source line N
   --reply-to PANE  the Rex pane that comments are sent to
   --color SCHEME   with --print: style the output for a dark or light terminal
@@ -73,6 +75,8 @@ Control commands:
   status, outline, changes
                         report where the viewer is, list its headings, or
                         list what changed since the document was last read
+  selection [markdown]  print the text the reader has selected, or the
+                        Markdown source of the blocks it touches
 
 Without --pane, ctl talks to the viewer started most recently. ID is a Rex
 block ID or the end of one.
@@ -106,6 +110,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
     let mut width = None;
     let mut images = true;
     let mut follow = true;
+    let mut mouse = true;
     let mut print = false;
     let mut color: Option<bool> = None;
     let mut it = args.into_iter();
@@ -135,6 +140,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
             "--remote-images" => remote_images = true,
             "--no-images" => images = false,
             "--no-follow" => follow = false,
+            "--no-mouse" => mouse = false,
             "--print" => print = true,
             "--color" => {
                 color = Some(match it.next().as_deref() {
@@ -179,7 +185,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
         }
         return print_document(path, width, color);
     }
-    app::run(app::Config { path, width, images, follow, line, reply_to, url, remote })
+    app::run(app::Config { path, width, images, follow, line, reply_to, url, remote, mouse })
 }
 
 fn print_document(path: Option<PathBuf>, width: Option<usize>, color: Option<bool>) -> Result<(), String> {

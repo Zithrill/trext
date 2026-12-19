@@ -27,6 +27,10 @@ pub struct Settings {
     pub big_headings: bool,
     /// A TrueType font file for those headings, instead of the system's.
     pub heading_font: Option<String>,
+    /// Take the mouse, for selecting in the document and clicking links.
+    pub mouse: bool,
+    /// Copy a selection as soon as the mouse button is let go.
+    pub copy_on_select: bool,
 }
 
 impl Default for Settings {
@@ -37,6 +41,8 @@ impl Default for Settings {
             remote_max_bytes: 8 * 1024 * 1024,
             big_headings: true,
             heading_font: None,
+            mouse: true,
+            copy_on_select: true,
         }
     }
 }
@@ -77,6 +83,8 @@ pub fn parse(text: &str) -> Settings {
                     value.split([',', ' ']).map(|h| h.trim().to_lowercase()).filter(|h| !h.is_empty()).collect()
             }
             "big_headings" => settings.big_headings = !matches!(value, "off" | "no" | "false"),
+            "mouse" => settings.mouse = !matches!(value, "off" | "no" | "false"),
+            "copy_on_select" => settings.copy_on_select = !matches!(value, "off" | "no" | "false"),
             "heading_font" => settings.heading_font = (!value.is_empty()).then(|| value.to_string()),
             "remote_max_bytes" => {
                 if let Ok(n) = value.replace('_', "").parse::<u64>() {

@@ -17,7 +17,7 @@ jobs:
       matrix:
         os: [macos-latest, ubuntu-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Show toolchain
         run: rustc --version && cargo --version
       - name: Check formatting
@@ -28,3 +28,16 @@ jobs:
         run: cargo test --locked
       - name: No dependencies
         run: test "$(cargo tree --locked --prefix none | wc -l | tr -d ' ')" = "1"
+
+  msrv:
+    name: Minimum Rust version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Read the version from Cargo.toml
+        id: msrv
+        run: echo "version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
+      - name: Install that toolchain
+        run: rustup toolchain install "${{ steps.msrv.outputs.version }}" --profile minimal
+      - name: Build and test with it
+        run: cargo "+${{ steps.msrv.outputs.version }}" test --locked

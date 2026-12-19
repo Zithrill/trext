@@ -19,6 +19,13 @@ Wiki links and embedded notes are resolved only inside the folder that holds the
 - The control socket is a Unix socket in a directory only the user can enter. Any program running as the same user can steer the viewer.
 - Comments sent to an agent are pasted as text and never submitted, but the reader should still read what was pasted before pressing Return.
 
+## How the repository is kept
+
+- Only the maintainer can push. `main` cannot be force-pushed or deleted.
+- CI runs with a read-only token and no secrets. It may use only GitHub's own actions, pinned to a commit, and a pull request from outside waits for approval before CI runs on it.
+- The crate has no third-party dependencies, and CI fails if one appears.
+- Secret scanning and push protection are on.
+
 ## Reporting a problem
 
 Please report vulnerabilities privately through [GitHub's advisory form](https://github.com/Zithrill/trext/security/advisories/new), not in a public issue. Include a document or command that shows the problem. You should hear back within a week.
